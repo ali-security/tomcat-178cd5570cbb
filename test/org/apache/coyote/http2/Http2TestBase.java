@@ -37,6 +37,10 @@ import java.util.Map;
 import java.util.Random;
 
 import javax.net.SocketFactory;
+import javax.net.ssl.SNIHostName;
+import javax.net.ssl.SNIServerName;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSocket;
 
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServlet;
@@ -681,10 +685,24 @@ public abstract class Http2TestBase extends TomcatBaseTest {
     }
 
     protected void openClientConnection(boolean tls, boolean autoAckSettings) throws IOException {
+        openClientConnection(tls, autoAckSettings, null);
+    }
+
+    protected void openClientConnection(boolean tls, boolean autoAckSettings, String sniHostName) throws IOException {
 
         SocketFactory socketFactory = tls ? TesterSupport.configureClientSsl() : SocketFactory.getDefault();
         // Open a connection
         s = socketFactory.createSocket("localhost", getPort());
+        if (sniHostName != null) {
+            // Request the given host name via SNI. The TLS handshake is
+            // deferred until the first read/write so this takes effect.
+            SSLSocket sslSocket = (SSLSocket) s;
+            List<SNIServerName> serverNames = new ArrayList<>(1);
+            serverNames.add(new SNIHostName(sniHostName));
+            SSLParameters sslParameters = sslSocket.getSSLParameters();
+            sslParameters.setServerNames(serverNames);
+            sslSocket.setSSLParameters(sslParameters);
+        }
         s.setSoTimeout(30000);
 
         os = new BufferedOutputStream(s.getOutputStream());
