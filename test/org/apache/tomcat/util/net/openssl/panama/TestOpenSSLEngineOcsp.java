@@ -68,6 +68,7 @@ public class TestOpenSSLEngineOcsp {
     // Constants from OpenSSL's x509_vfy.h and ocsp.h
     private static final int X509_V_OK = 0;
     private static final int X509_V_ERR_UNABLE_TO_GET_CRL = 3;
+    private static final int X509_V_ERR_APPLICATION_VERIFICATION = 50;
     private static final int X509_V_ERR_OCSP_RESP_INVALID = 96;
     private static final int X509_V_ERR_OCSP_SIGNATURE_FAILURE = 97;
     private static final int X509_V_ERR_OCSP_NOT_YET_VALID = 98;
@@ -76,7 +77,13 @@ public class TestOpenSSLEngineOcsp {
     private static final int V_OCSP_CERTSTATUS_REVOKED = 1;
     private static final int V_OCSP_CERTSTATUS_UNKNOWN = 2;
     private static final int OCSP_RESPONSE_STATUS_SUCCESSFUL = 0;
+    private static final int OCSP_RESPONSE_STATUS_MALFORMEDREQUEST = 1;
+    private static final int OCSP_RESPONSE_STATUS_INTERNALERROR = 2;
     private static final int OCSP_RESPONSE_STATUS_TRYLATER = 3;
+    private static final int OCSP_RESPONSE_STATUS_SIGREQUIRED = 5;
+    private static final int OCSP_RESPONSE_STATUS_UNAUTHORIZED = 6;
+    // Same as OpenSSLEngine
+    private static final int OCSP_MAX_RESPONSE_SIZE = 64 * 1024;
     private static final int MBSTRING_ASC = 0x1001;
 
     private static final int DEFAULT_OCSP_TIMEOUT = 15000;
@@ -145,6 +152,9 @@ public class TestOpenSSLEngineOcsp {
     private static Object rogueCaCert;
     private static Object rogueCaKey;
     private static Object trustStore;
+    // Client certificate without an AIA extension
+    private static Object noAiaLeafCert;
+    private static Object noAiaLeafKey;
 
     // Verification callback of the FFM engine as a native function pointer
     private static Object verifyCallback;
@@ -154,6 +164,9 @@ public class TestOpenSSLEngineOcsp {
 
     // The response the OCSP responder will return
     private static volatile ResponseMode responseMode = ResponseMode.GOOD;
+
+    // The verification error after the last call to verifyChain()
+    private int lastVerifyError;
 
     private Object sslCtx;
     private Object engineState;
@@ -251,6 +264,9 @@ public class TestOpenSSLEngineOcsp {
                 "OCSP;URI:" + responderUrl(OCSP_PATH));
         leafCert = leaf[0];
         leafKey = leaf[1];
+        Object[] noAiaLeaf = createCertificate("Tomcat OCSP Test Client No AIA", 3, caCert, caKey, null);
+        noAiaLeafCert = noAiaLeaf[0];
+        noAiaLeafKey = noAiaLeaf[1];
         // Same subject as the trusted CA but with a different key
         Object[] rogueCa = createCertificate("Tomcat OCSP Test CA", 1, null, null, null);
         rogueCaCert = rogueCa[0];
@@ -275,7 +291,7 @@ public class TestOpenSSLEngineOcsp {
             x509StoreFree.invokeWithArguments(trustStore);
             trustStore = null;
         }
-        for (Object x509 : new Object[] { caCert, leafCert, rogueCaCert }) {
+        for (Object x509 : new Object[] { caCert, leafCert, rogueCaCert, noAiaLeafCert }) {
             if (x509 != null) {
                 call("X509_free", x509);
             }
@@ -283,7 +299,8 @@ public class TestOpenSSLEngineOcsp {
         caCert = null;
         leafCert = null;
         rogueCaCert = null;
-        for (Object key : new Object[] { caKey, leafKey, rogueCaKey }) {
+        noAiaLeafCert = null;
+        for (Object key : new Object[] { caKey, leafKey, rogueCaKey, noAiaLeafKey }) {
             if (key != null) {
                 call("EVP_PKEY_free", key);
             }
@@ -291,6 +308,7 @@ public class TestOpenSSLEngineOcsp {
         caKey = null;
         leafKey = null;
         rogueCaKey = null;
+        noAiaLeafKey = null;
         responseMode = ResponseMode.GOOD;
     }
 
@@ -420,6 +438,76 @@ public class TestOpenSSLEngineOcsp {
     }
 
 
+    @Test
+    public void testResponseCertificateStatusUnknown() throws Throwable {
+        // A valid response from a trusted responder that does not know the certificate is not a good response
+        doTestResponseRejected(ResponseMode.CERT_STATUS_UNKNOWN, X509_V_ERR_APPLICATION_VERIFICATION);
+    }
+
+
+    @Test
+    public void testResponseMalformedRequest() throws Throwable {
+        // The unsigned malformedRequest response status is not a responder availability issue
+        doTestResponseRejected(ResponseMode.MALFORMED_REQUEST, X509_V_ERR_APPLICATION_VERIFICATION);
+    }
+
+
+    @Test
+    public void testResponseSigRequired() throws Throwable {
+        // The unsigned sigRequired response status is not a responder availability issue
+        doTestResponseRejected(ResponseMode.SIG_REQUIRED, X509_V_ERR_APPLICATION_VERIFICATION);
+    }
+
+
+    @Test
+    public void testResponseUnauthorized() throws Throwable {
+        // The unsigned unauthorized response status is not a responder availability issue
+        doTestResponseRejected(ResponseMode.UNAUTHORIZED, X509_V_ERR_APPLICATION_VERIFICATION);
+    }
+
+
+    @Test
+    public void testResponseInternalError() throws Throwable {
+        // The responder is unable to provide a status. This is a responder availability issue.
+        doTestResponseSoftFail(ResponseMode.INTERNAL_ERROR);
+    }
+
+
+    @Test
+    public void testResponseHttpError() throws Throwable {
+        // The responder is unable to provide a status. This is a responder availability issue.
+        doTestResponseSoftFail(ResponseMode.HTTP_ERROR);
+    }
+
+
+    @Test
+    public void testResponseTooLarge() throws Throwable {
+        // The response must not be read beyond the maximum size
+        doTestResponseRejected(ResponseMode.TOO_LARGE, X509_V_ERR_OCSP_RESP_INVALID);
+    }
+
+
+    @Test
+    public void testNoOcspUrl() throws Throwable {
+        // No OCSP URL so the status cannot be obtained. This is a responder availability issue.
+        Assert.assertTrue("Client certificate rejected although OCSP soft fail is used", verifyChain(noAiaLeafCert));
+        Assert.assertEquals(X509_V_ERR_UNABLE_TO_GET_CRL, lastVerifyError);
+    }
+
+
+    private void doTestResponseSoftFail(ResponseMode mode) throws Throwable {
+        responseMode = mode;
+
+        createVerificationContext(leafCert, DEFAULT_OCSP_TIMEOUT);
+        Assert.assertEquals(V_OCSP_CERTSTATUS_UNKNOWN, processOCSPRequest(responderUrl(OCSP_PATH)));
+        Assert.assertEquals(X509_V_ERR_UNABLE_TO_GET_CRL, getError());
+        releaseVerificationContext();
+
+        // Soft fail: an unavailable responder does not prevent the client certificate being accepted
+        Assert.assertTrue("Client certificate rejected although OCSP soft fail is used", verifyChain());
+    }
+
+
     private void doTestResponseRejected(ResponseMode mode, int expectedError) throws Throwable {
         responseMode = mode;
 
@@ -492,9 +580,15 @@ public class TestOpenSSLEngineOcsp {
      * way as for a TLS handshake that requires a client certificate.
      */
     private boolean verifyChain() throws Throwable {
-        createVerificationContext(leafCert, DEFAULT_OCSP_TIMEOUT);
+        return verifyChain(leafCert);
+    }
+
+
+    private boolean verifyChain(Object cert) throws Throwable {
+        createVerificationContext(cert, DEFAULT_OCSP_TIMEOUT);
         x509StoreCtxSetVerifyCb.invokeWithArguments(x509ctx, verifyCallback);
         int result = ((Integer) x509VerifyCert.invokeWithArguments(x509ctx)).intValue();
+        lastVerifyError = getError();
         releaseVerificationContext();
         return result > 0;
     }
@@ -522,6 +616,24 @@ public class TestOpenSSLEngineOcsp {
                 break;
             case TRY_LATER:
                 respondOcspStatus(exchange, OCSP_RESPONSE_STATUS_TRYLATER);
+                break;
+            case MALFORMED_REQUEST:
+                respondOcspStatus(exchange, OCSP_RESPONSE_STATUS_MALFORMEDREQUEST);
+                break;
+            case INTERNAL_ERROR:
+                respondOcspStatus(exchange, OCSP_RESPONSE_STATUS_INTERNALERROR);
+                break;
+            case SIG_REQUIRED:
+                respondOcspStatus(exchange, OCSP_RESPONSE_STATUS_SIGREQUIRED);
+                break;
+            case UNAUTHORIZED:
+                respondOcspStatus(exchange, OCSP_RESPONSE_STATUS_UNAUTHORIZED);
+                break;
+            case HTTP_ERROR:
+                respond(exchange, 500, new byte[0]);
+                break;
+            case TOO_LARGE:
+                respond(exchange, 200, new byte[OCSP_MAX_RESPONSE_SIZE + 4096]);
                 break;
             default:
                 respondOcsp(exchange, mode);
@@ -620,6 +732,9 @@ public class TestOpenSSLEngineOcsp {
             switch (mode) {
                 case REVOKED:
                     certStatus = V_OCSP_CERTSTATUS_REVOKED;
+                    break;
+                case CERT_STATUS_UNKNOWN:
+                    certStatus = V_OCSP_CERTSTATUS_UNKNOWN;
                     break;
                 case SIGNED_BY_ROGUE_CA:
                     signerCert = rogueCaCert;
@@ -828,6 +943,13 @@ public class TestOpenSSLEngineOcsp {
         NOT_YET_VALID,
         TOO_OLD,
         SLOW,
-        TRY_LATER
+        TRY_LATER,
+        CERT_STATUS_UNKNOWN,
+        MALFORMED_REQUEST,
+        INTERNAL_ERROR,
+        SIG_REQUIRED,
+        UNAUTHORIZED,
+        HTTP_ERROR,
+        TOO_LARGE
     }
 }
