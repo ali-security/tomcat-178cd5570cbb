@@ -13,24 +13,40 @@
 name: Smoke Test
 
 on:
-  push:
-    branches:
-      - 11.0.x
-  pull_request:
-    branches:
-      - 11.0.x
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Ant test.name include pattern(s); empty runs the full suite"
+        required: false
+        default: ""
 
 env:
   LC_ALL: en_US.UTF-8
+  OPENSSL_VERSION: 3.5.0
+  TCNATIVE_VERSION: 2.0.9
+  TCNATIVE_SHA512: c8eb81de1cf7316174c36038c2133b013fd18ba11df09c41edb927ff33fef46863ef706b6193487ecde1eed7055d4c47fa23fc29d5a8d53f0c4b6d69b0ce9b33
+  TEST_SUMMARY_AWK: |
+    FNR == 1 { suite = FILENAME; sub(/.*TEST-/, "", suite); sub(/\.txt$/, "", suite); files++ }
+    /^Tests run: / { l = $0; gsub(/,/, "", l); split(l, f, " "); run += f[3]; fail += f[5]; err += f[7]; skip += f[9]; hdr++ }
+    /^Testcase: / { tc++; last = $0; sub(/^Testcase: /, "", last); sub(/ took .*$/, "", last) }
+    /^\tSKIPPED/ { msg = $0; sub(/^\tSKIPPED:? ?/, "", msg); if (msg == "") msg = "(no message)"; printf "SKIPPED %s :: %s -- reason: %s\n", suite, last, msg; sk++; grp[msg]++ }
+    /^\tFAILED|^\tCaused an ERROR/ { printf "FAILED %s :: %s\n", suite, last }
+    END {
+      printf "TOTALS: suites=%d tests_run=%d failures=%d errors=%d skipped=%d passed=%d (Testcase lines=%d, SKIPPED lines=%d, suite headers=%d)\n", files, run, fail, err, skip, run - fail - err - skip, tc, sk, hdr
+      for (r in grp) printf "SKIP-GROUP %d x %s\n", grp[r], r
+    }
 
 jobs:
   JDKxx_Matrix:
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         isMain:
           - ${{ contains(github.ref, 'main') }}
-        java: [ 26-ea ]
+        # 26-ea now resolves to a JDK 26 build whose new java.lang classes fail
+        # jakarta.el.TestImportHandlerStandardPackages at this tag; 25 is the release JDK.
+        java: [ 25 ]
         os: [ ubuntu-latest ]
     name: JDK${{ matrix.java }} ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -42,11 +58,45 @@ jobs:
       with:
         java-version: ${{ matrix.java }}
         distribution: zulu
+        cache: ''
+    - name: Cache Tomcat build libraries
+      uses: actions/cache@v4
+      with:
+        path: ~/tomcat-build-libs
+        key: tomcat-build-libs-${{ runner.os }}-${{ hashFiles('build.properties.default') }}
+    - name: Build OpenSSL and Tomcat Native
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libapr1-dev build-essential
+        cd "$RUNNER_TEMP"
+        curl -fsSL -o openssl.tar.gz "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz"
+        curl -fsSL -o openssl.tar.gz.sha256 "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz.sha256"
+        echo "$(cut -d' ' -f1 openssl.tar.gz.sha256)  openssl.tar.gz" | sha256sum -c -
+        tar xzf openssl.tar.gz
+        (cd "openssl-${OPENSSL_VERSION}" && ./Configure shared no-tests no-docs --prefix="$RUNNER_TEMP/openssl" --libdir=lib && make -j"$(nproc)" && make install_sw)
+        curl -fsSL -o tcnative.tar.gz "https://archive.apache.org/dist/tomcat/tomcat-connectors/native/${TCNATIVE_VERSION}/source/tomcat-native-${TCNATIVE_VERSION}-src.tar.gz"
+        echo "${TCNATIVE_SHA512}  tcnative.tar.gz" | sha512sum -c -
+        tar xzf tcnative.tar.gz
+        (cd "tomcat-native-${TCNATIVE_VERSION}-src/native" && ./configure --with-apr=/usr/bin/apr-1-config --with-java-home="$JAVA_HOME" --with-ssl="$RUNNER_TEMP/openssl" --prefix="$RUNNER_TEMP/tcnative" && make -j"$(nproc)" && make install)
+        echo "LD_LIBRARY_PATH=$RUNNER_TEMP/openssl/lib:$RUNNER_TEMP/tcnative/lib" >> "$GITHUB_ENV"
+        echo "$RUNNER_TEMP/openssl/bin" >> "$GITHUB_PATH"
     - name: Build
       run: |
-        ant -noinput echoproperties deploy embed test-nio test-status
+        if [ -n "${{ inputs.test-filter }}" ]; then
+          ant -noinput echoproperties deploy embed test-nio test-status "-Dtest.name=${{ inputs.test-filter }}"
+        else
+          ant -noinput echoproperties deploy embed test-nio test-status
+        fi
       env:
         ANT_OPTS: -Dtest.openssl.exists=false -Dtest.excludePerformance=true -Dtest.exclude=jakarta/servlet/http/TestHttpServletResponseSendError.java,org/apache/catalina/authenticator/TestFormAuthenticatorA.java,org/apache/catalina/authenticator/TestFormAuthenticatorB.java,org/apache/catalina/authenticator/TestFormAuthenticatorC.java,org/apache/catalina/authenticator/TestSSOnonLoginAndBasicAuthenticator.java,org/apache/catalina/authenticator/TestSSOnonLoginAndDigestAuthenticator.java,org/apache/catalina/core/TestAsyncContextImpl.java,org/apache/catalina/core/TestAsyncContextStateChanges.java,org/apache/catalina/core/TestStandardContextResources.java,org/apache/catalina/core/TestStandardWrapper.java,org/apache/catalina/loader/TestVirtualContext.java,org/apache/catalina/mapper/TestMapperWebapps.java,org/apache/catalina/nonblocking/TestNonBlockingAPI.java,org/apache/catalina/servlets/TestDefaultServletEncodingPassThroughBom.java,org/apache/catalina/servlets/TestDefaultServletEncodingWithBom.java,org/apache/catalina/servlets/TestDefaultServletEncodingWithoutBom.java,org/apache/catalina/servlets/TestDefaultServletIfMatchRequests.java,org/apache/catalina/servlets/TestDefaultServlet.java,org/apache/catalina/servlets/TestDefaultServletOptions.java,org/apache/catalina/servlets/TestWebdavServletOptionsFile.java,org/apache/catalina/startup/TestContextConfig.java,org/apache/catalina/startup/TestHostConfigAutomaticDeploymentA.java,org/apache/catalina/startup/TestHostConfigAutomaticDeploymentB.java,org/apache/catalina/startup/TestHostConfigAutomaticDeploymentC.java,org/apache/catalina/valves/rewrite/TestRewriteValve.java,org/apache/catalina/valves/TestStuckThreadDetectionValve.java,org/apache/coyote/ajp/TestAbstractAjpProcessor.java,org/apache/coyote/http11/filters/TestChunkedInputFilter.java,org/apache/coyote/http11/TestHttp11InputBufferCRLF.java,org/apache/coyote/http11/TestHttp11InputBuffer.java,org/apache/coyote/http11/TestHttp11Processor.java,org/apache/coyote/http2/TestAsync.java,org/apache/coyote/http2/TestHttp2ConnectionTimeouts.java,org/apache/coyote/http2/TestHttp2Limits.java,org/apache/coyote/http2/TestHttp2Section_6_8.java,org/apache/coyote/http2/TestHttp2Timeouts.java,org/apache/coyote/http2/TestStreamQueryString.java,org/apache/el/TestELInJsp.java,org/apache/jasper/compiler/TestCompiler.java,org/apache/jasper/compiler/TestEncodingDetector.java,org/apache/jasper/compiler/TestGenerator.java,org/apache/jasper/compiler/TestJspConfig.java,org/apache/jasper/compiler/TestJspDocumentParser.java,org/apache/jasper/compiler/TestValidator.java,org/apache/jasper/optimizations/TestELInterpreterTagSetters.java,org/apache/jasper/optimizations/TestStringInterpreterTagSetters.java,org/apache/jasper/runtime/TestCustomHttpJspPage.java,org/apache/jasper/runtime/TestJspContextWrapper.java,org/apache/jasper/runtime/TestJspRuntimeLibrary.java,org/apache/jasper/runtime/TestPageContextImpl.java,org/apache/jasper/servlet/TestTldScanner.java,org/apache/naming/resources/TestWarDirContext.java,org/apache/naming/TestEnvEntry.java,org/apache/tomcat/util/net/TestClientCert.java,org/apache/tomcat/util/net/TestCustomSslTrustManager.java,org/apache/tomcat/util/net/TestSSLHostConfigCompat.java,org/apache/tomcat/util/net/TestSsl.java,org/apache/tomcat/websocket/server/TestSlowClient.java,org/apache/tomcat/websocket/server/TestWsRemoteEndpointImplServerDeadlock.java,org/apache/tomcat/websocket/TestWebSocketFrameClientSSL.java,org/apache/tomcat/websocket/TestWsWebSocketContainer.java,org/apache/tomcat/websocket/TestWsWebSocketContainerTimeoutServer.java,org/apache/catalina/tribes/group/interceptors/TestTcpFailureDetector.java,org/apache/catalina/filters/TestRateLimitFilter.java,jakarta/servlet/http/TestHttpServletDoHeadInvalidWrite*.java,jakarta/servlet/http/TestHttpServletDoHeadValidWrite*.java
+    - name: Test summary
+      if: ${{ !cancelled() }}
+      run: |
+        if ls output/build/logs/TEST-*.txt > /dev/null 2>&1; then
+          awk "$TEST_SUMMARY_AWK" output/build/logs/TEST-*.txt
+        else
+          echo "No test logs found in output/build/logs"
+        fi
 
     - name: Upload logs
       if: ${{ !cancelled() }}
@@ -57,3 +107,101 @@ jobs:
           hs_err_*.log
           output/build/logs/TEST*.txt
         retention-days: 7
+
+  Release_Jar:
+    timeout-minutes: 30
+    name: Release jar (JDK 25)
+    runs-on: ubuntu-latest
+    steps:
+    - name: Git Checkout
+      uses: actions/checkout@v4
+    - name: Set up Java
+      uses: actions/setup-java@v4
+      with:
+        # Release JDK per build.properties.release is 25+36 (Temurin); JDK 21 javac output
+        # differs in 57 classes. embed-core excludes the FFM/panama classes regardless.
+        java-version: '25'
+        distribution: temurin
+        cache: ''
+    - name: Cache Tomcat build libraries
+      uses: actions/cache@v4
+      with:
+        path: ~/tomcat-build-libs
+        key: tomcat-build-libs-${{ runner.os }}-${{ hashFiles('build.properties.default') }}
+    - name: Build embedded jars
+      run: |
+        ant -version
+        ant -noinput embed-jars
+        mkdir -p seal-dist
+        cp output/embed/tomcat-embed-core.jar seal-dist/tomcat-embed-core-11.0.12.jar
+        unzip -l seal-dist/tomcat-embed-core-11.0.12.jar | tail -1
+    - name: Upload jar
+      uses: actions/upload-artifact@v4
+      with:
+        name: tomcat-embed-core-jar
+        path: seal-dist/tomcat-embed-core-11.0.12.jar
+        if-no-files-found: error
+
+  Full_Tests:
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: catalina
+            tests: "org/apache/catalina/**/Test*.java"
+          - leg: coyote
+            tests: "org/apache/coyote/**/Test*.java"
+          - leg: tomcat
+            tests: "org/apache/tomcat/**/Test*.java"
+          - leg: misc
+            tests: "jakarta/**/Test*.java,org/apache/el/**/Test*.java,org/apache/jasper/**/Test*.java,org/apache/juli/**/Test*.java,org/apache/naming/**/Test*.java,util/**/Test*.java"
+    name: Full tests ${{ matrix.leg }} (JDK 25)
+    runs-on: ubuntu-latest
+    steps:
+    - name: Git Checkout
+      uses: actions/checkout@v4
+    - name: Set up Java
+      uses: actions/setup-java@v4
+      with:
+        java-version: '25'
+        distribution: temurin
+        cache: ''
+    - name: Cache Tomcat build libraries
+      uses: actions/cache@v4
+      with:
+        path: ~/tomcat-build-libs
+        key: tomcat-build-libs-${{ runner.os }}-${{ hashFiles('build.properties.default') }}
+    - name: Build OpenSSL and Tomcat Native
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libapr1-dev build-essential
+        cd "$RUNNER_TEMP"
+        curl -fsSL -o openssl.tar.gz "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz"
+        curl -fsSL -o openssl.tar.gz.sha256 "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz.sha256"
+        echo "$(cut -d' ' -f1 openssl.tar.gz.sha256)  openssl.tar.gz" | sha256sum -c -
+        tar xzf openssl.tar.gz
+        (cd "openssl-${OPENSSL_VERSION}" && ./Configure shared no-tests no-docs --prefix="$RUNNER_TEMP/openssl" --libdir=lib && make -j"$(nproc)" && make install_sw)
+        curl -fsSL -o tcnative.tar.gz "https://archive.apache.org/dist/tomcat/tomcat-connectors/native/${TCNATIVE_VERSION}/source/tomcat-native-${TCNATIVE_VERSION}-src.tar.gz"
+        echo "${TCNATIVE_SHA512}  tcnative.tar.gz" | sha512sum -c -
+        tar xzf tcnative.tar.gz
+        (cd "tomcat-native-${TCNATIVE_VERSION}-src/native" && ./configure --with-apr=/usr/bin/apr-1-config --with-java-home="$JAVA_HOME" --with-ssl="$RUNNER_TEMP/openssl" --prefix="$RUNNER_TEMP/tcnative" && make -j"$(nproc)" && make install)
+        echo "LD_LIBRARY_PATH=$RUNNER_TEMP/openssl/lib:$RUNNER_TEMP/tcnative/lib" >> "$GITHUB_ENV"
+        echo "$RUNNER_TEMP/openssl/bin" >> "$GITHUB_PATH"
+    - name: Run tests
+      run: |
+        if [ -n "${{ inputs.test-filter }}" ]; then
+          TESTS="${{ inputs.test-filter }}"
+        else
+          TESTS="${{ matrix.tests }}"
+        fi
+        ant -noinput test-nio "-Dtest.name=$TESTS" -Dtest.threads=4 -Dtest.excludePerformance=true \
+          "-Dtest.apr.loc=$RUNNER_TEMP/tcnative/lib" "-Dtest.openssl.path=$RUNNER_TEMP/openssl/bin/openssl" test-status
+    - name: Test summary
+      if: ${{ !cancelled() }}
+      run: |
+        if ls output/build/logs/TEST-*.txt > /dev/null 2>&1; then
+          awk "$TEST_SUMMARY_AWK" output/build/logs/TEST-*.txt
+        else
+          echo "No test logs found in output/build/logs"
+        fi
