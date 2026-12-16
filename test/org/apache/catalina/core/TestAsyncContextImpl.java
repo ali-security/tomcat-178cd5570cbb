@@ -19,6 +19,8 @@ package org.apache.catalina.core;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintWriter;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
@@ -27,7 +29,9 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 import java.util.logging.LogManager;
 
@@ -38,6 +42,7 @@ import jakarta.servlet.DispatcherType;
 import jakarta.servlet.GenericServlet;
 import jakarta.servlet.RequestDispatcher;
 import jakarta.servlet.Servlet;
+import jakarta.servlet.ServletContext;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.ServletOutputStream;
 import jakarta.servlet.ServletRequest;
@@ -49,6 +54,7 @@ import jakarta.servlet.ServletResponseWrapper;
 import jakarta.servlet.WriteListener;
 import jakarta.servlet.http.HttpServlet;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletRequestWrapper;
 import jakarta.servlet.http.HttpServletResponse;
 
 import org.junit.Assert;
@@ -3101,6 +3107,277 @@ public class TestAsyncContextImpl extends TomcatBaseTest {
                 // Ignore
             } finally {
                 threadCompleteLatch.countDown();
+            }
+        }
+    }
+
+    /*
+     * The request URI includes dot segments that return to the context path. The remainder of the URI must still be
+     * used for the dispatch. The servlet should see exactly the same path info before and after the dispatch.
+     */
+    @Test
+    public void testAsyncDispatchDotSegmentsAfterContextPath() throws Exception {
+        doTestAsyncDispatchPath("/test/../test/semicolon/foo", "/foo|/foo");
+    }
+
+
+    @Test
+    public void testAsyncDispatchDotSegmentsAfterContextPathRepeated() throws Exception {
+        doTestAsyncDispatchPath("/test/../test/../test/semicolon/foo", "/foo|/foo");
+    }
+
+
+    /*
+     * The dot segments that climb out of the context follow other segments rather than immediately following the
+     * context path.
+     */
+    @Test
+    public void testAsyncDispatchDotSegmentsLaterClimbOutOfContext() throws Exception {
+        doTestAsyncDispatchPath("/test/a/b/c/../../../../test/semicolon/foo", "/foo|/foo");
+    }
+
+
+    @Test
+    public void testAsyncDispatchEncodedDotSegmentsAfterContextPath() throws Exception {
+        doTestAsyncDispatchPath("/test/%2e%2e/test/semicolon/foo", "/foo|/foo");
+    }
+
+
+    /*
+     * A failed dispatch must not change the state of the request. The application must be able to recover from the
+     * failure. In particular, the async attributes that record the original request must not have been set by the
+     * failed attempt.
+     */
+    @Test
+    public void testAsyncDispatchFailureLeavesRequestUnchanged() throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+        Context context = tomcat.addContext("/test", null);
+
+        Wrapper w = Tomcat.addServlet(context, "recover", new AsyncDispatchFailureServlet());
+        w.setAsyncSupported(true);
+        context.addServletMappingDecoded("/recover", "recover");
+        tomcat.start();
+
+        ByteChunk responseBody = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + "/test/recover", responseBody, null);
+
+        Assert.assertEquals(200, rc);
+        // Failed with UnsupportedOperationException, no async attribute set, then the recovery dispatch worked
+        Assert.assertEquals("UOE|null|dispatched", responseBody.toString());
+    }
+
+
+    private static class AsyncDispatchFailureServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        protected void doGet(HttpServletRequest req, HttpServletResponse resp) throws IOException {
+            if (req.getDispatcherType() == DispatcherType.ASYNC) {
+                resp.setContentType("text/plain");
+                resp.getWriter().print(req.getAttribute("result") + "|dispatched");
+                return;
+            }
+
+            AsyncContext ac = req.startAsync();
+            String result;
+            try {
+                // Escapes the context so there is no dispatcher
+                ac.dispatch("/../outside");
+                result = "dispatched?";
+            } catch (UnsupportedOperationException e) {
+                result = "UOE";
+            }
+            // The async attributes (set when a dispatch is made) must not have been set by the failed attempt
+            result = result + "|" + req.getAttribute(AsyncContext.ASYNC_REQUEST_URI);
+            req.setAttribute("result", result);
+            // Recover from the failure
+            ac.dispatch();
+        }
+    }
+
+
+    private void doTestAsyncDispatchPath(String path, String expected) throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+        Context context = tomcat.addContext("/test", null);
+
+        Wrapper w = Tomcat.addServlet(context, "semicolon", new AsyncDispatchPathInfoServlet());
+        w.setAsyncSupported(true);
+        context.addServletMappingDecoded("/semicolon/*", "semicolon");
+        tomcat.start();
+
+        ByteChunk responseBody = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + path, responseBody, null);
+
+        Assert.assertEquals(200, rc);
+        Assert.assertEquals(expected, responseBody.toString());
+    }
+
+
+    /*
+     * The path for the dispatch in AsyncContext.dispatch() is derived by the container so, if it can't be used, the
+     * application can't be expected to recover. If the caller is not the container thread that is processing the
+     * request there is nothing to handle the exception so the container must complete the request rather than leave
+     * it waiting for the async timeout (which could be infinite).
+     */
+    @Test
+    public void testAsyncDispatchNoArgFailureNonContainerThread() throws Exception {
+        AsyncDispatchNoArgFailureServlet servlet = new AsyncDispatchNoArgFailureServlet(false);
+        long elapsed = doTestAsyncDispatchNoArgFailure(servlet);
+
+        // The async timeout is 10s
+        Assert.assertTrue("Request waited for the async timeout: " + elapsed + "ms", elapsed < 5000);
+        Assert.assertTrue("The caller must be told about the failure", servlet.callerException.get() instanceof
+                UnsupportedOperationException);
+        /*
+         * The client can receive the response before the container thread calls onError() so wait for onComplete(),
+         * which is called after onError(), before checking what onError() received.
+         */
+        Assert.assertTrue("onComplete() must be called", servlet.completed.await(5, TimeUnit.SECONDS));
+        // The failure is handled like any other failure of an async dispatch so may be wrapped
+        Throwable listenerThrowable = servlet.listenerThrowable.get();
+        while (listenerThrowable != null && !(listenerThrowable instanceof UnsupportedOperationException)) {
+            listenerThrowable = listenerThrowable.getCause();
+        }
+        Assert.assertNotNull("onError() must be called with the failure", listenerThrowable);
+    }
+
+
+    /*
+     * As above but the caller is the container thread that is processing the request so the exception propagates out
+     * of the application and is handled in the usual way.
+     */
+    @Test
+    public void testAsyncDispatchNoArgFailureContainerThread() throws Exception {
+        AsyncDispatchNoArgFailureServlet servlet = new AsyncDispatchNoArgFailureServlet(true);
+        long elapsed = doTestAsyncDispatchNoArgFailure(servlet);
+
+        Assert.assertTrue("Request waited for the async timeout: " + elapsed + "ms", elapsed < 5000);
+        Assert.assertTrue("onComplete() must be called", servlet.completed.await(5, TimeUnit.SECONDS));
+    }
+
+
+    private long doTestAsyncDispatchNoArgFailure(AsyncDispatchNoArgFailureServlet servlet) throws Exception {
+        ByteChunk responseBody = new ByteChunk();
+        int expectedStatus = 500;
+        Tomcat tomcat = getTomcatInstance();
+        Context context = tomcat.addContext("/test", null);
+
+        Wrapper w = Tomcat.addServlet(context, "failure", servlet);
+        w.setAsyncSupported(true);
+        context.addServletMappingDecoded("/failure", "failure");
+        tomcat.start();
+
+        long start = System.nanoTime();
+        int rc = getUrl("http://localhost:" + getPort() + "/test/failure", responseBody, null);
+        long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+
+        Assert.assertEquals(responseBody.toString(), expectedStatus, rc);
+        return elapsed;
+    }
+
+
+    /*
+     * Starts async processing with a request that provides a ServletContext that can't provide a dispatcher that
+     * supports async dispatching. This simulates a failure in the container.
+     */
+    private static class AsyncDispatchNoArgFailureServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        private final boolean containerThread;
+        private final transient AtomicReference<Throwable> callerException = new AtomicReference<>();
+        private final transient AtomicReference<Throwable> listenerThrowable = new AtomicReference<>();
+        private final transient CountDownLatch completed = new CountDownLatch(1);
+
+        AsyncDispatchNoArgFailureServlet(boolean containerThread) {
+            this.containerThread = containerThread;
+        }
+
+        @Override
+        protected void doGet(HttpServletRequest req, HttpServletResponse resp) throws IOException {
+            ServletContext realContext = req.getServletContext();
+            ServletContext brokenContext = (ServletContext) Proxy.newProxyInstance(
+                    getClass().getClassLoader(), new Class<?>[] { ServletContext.class }, (proxy, method, args) -> {
+                        if ("getRequestDispatcher".equals(method.getName())) {
+                            // Not an AsyncDispatcher
+                            return new RequestDispatcher() {
+                                @Override
+                                public void forward(ServletRequest request, ServletResponse response) {
+                                    // NO-OP
+                                }
+
+                                @Override
+                                public void include(ServletRequest request, ServletResponse response) {
+                                    // NO-OP
+                                }
+                            };
+                        }
+                        try {
+                            return method.invoke(realContext, args);
+                        } catch (InvocationTargetException e) {
+                            throw e.getCause();
+                        }
+                    });
+            HttpServletRequest brokenRequest = new HttpServletRequestWrapper(req) {
+                @Override
+                public ServletContext getServletContext() {
+                    return brokenContext;
+                }
+            };
+
+            AsyncContext ac = req.startAsync(brokenRequest, resp);
+            // Long enough that the test fails if the request is left to time out
+            ac.setTimeout(10000);
+            ac.addListener(new AsyncListener() {
+                @Override
+                public void onComplete(AsyncEvent event) {
+                    completed.countDown();
+                }
+
+                @Override
+                public void onTimeout(AsyncEvent event) {
+                    // NO-OP
+                }
+
+                @Override
+                public void onError(AsyncEvent event) {
+                    listenerThrowable.set(event.getThrowable());
+                }
+
+                @Override
+                public void onStartAsync(AsyncEvent event) {
+                    // NO-OP
+                }
+            });
+            if (containerThread) {
+                ac.dispatch();
+            } else {
+                new Thread(() -> {
+                    try {
+                        ac.dispatch();
+                    } catch (RuntimeException e) {
+                        callerException.set(e);
+                    }
+                }).start();
+            }
+        }
+    }
+
+
+    private static class AsyncDispatchPathInfoServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        protected void doGet(HttpServletRequest req, HttpServletResponse resp) throws ServletException, IOException {
+            if (req.getAttribute("first") == null) {
+                req.setAttribute("first", req.getPathInfo());
+                AsyncContext ac = req.startAsync();
+                ac.dispatch();
+            } else {
+                resp.setContentType("text/plain");
+                resp.getWriter().print(req.getAttribute("first") + "|" + req.getPathInfo());
             }
         }
     }
