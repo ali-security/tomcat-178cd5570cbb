@@ -251,9 +251,9 @@ public class TestHttp2Sendfile extends Http2TestBase {
         Tomcat tomcat = getTomcatInstance();
         Context ctxt = getProgrammaticRootContext();
         Tomcat.addServlet(ctxt, "simple", new SimpleServlet());
-        ctxt.addServletMapping("/simple", "simple");
+        ctxt.addServletMappingDecoded("/simple", "simple");
         Tomcat.addServlet(ctxt, "sendfile", new SendfileServlet(file));
-        ctxt.addServletMapping("/sendfile", "sendfile");
+        ctxt.addServletMappingDecoded("/sendfile", "sendfile");
         tomcat.start();
 
         openClientConnection();

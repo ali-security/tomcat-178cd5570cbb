@@ -75,8 +75,9 @@ public class TestStreamProcessorAsyncStreamError extends Http2TestBase {
 
 
     /*
-     * An empty DATA frame on a half-closed (remote) stream is a stream error that is detected by the connection thread.
-     * The async timeout must still be processed so the processor is removed from the waiting processors and recycled.
+     * A WINDOW_UPDATE frame with a zero increment for the stream is a stream error that is detected by the connection
+     * thread. The async timeout must still be processed so the processor is removed from the waiting processors and
+     * recycled.
      */
     @Test
     public void testStreamErrorThenTimeout() throws Exception {
@@ -315,10 +316,10 @@ public class TestStreamProcessorAsyncStreamError extends Http2TestBase {
         Context ctxt = getProgrammaticRootContext();
         // Target of the HTTP/2 upgrade request
         Tomcat.addServlet(ctxt, "simple", new SimpleServlet());
-        ctxt.addServletMapping("/simple", "simple");
+        ctxt.addServletMappingDecoded("/simple", "simple");
         Wrapper w = Tomcat.addServlet(ctxt, "async", new AsyncServlet(asyncContext, asyncTimeout, asyncCompleted, asyncError));
         w.setAsyncSupported(true);
-        ctxt.addServletMapping("/async", "async");
+        ctxt.addServletMappingDecoded("/async", "async");
         Tomcat.addServlet(ctxt, "block", new HttpServlet() {
             private static final long serialVersionUID = 1L;
 
@@ -333,7 +334,7 @@ public class TestStreamProcessorAsyncStreamError extends Http2TestBase {
                 }
             }
         });
-        ctxt.addServletMapping("/block", "block");
+        ctxt.addServletMappingDecoded("/block", "block");
         Wrapper delayed = Tomcat.addServlet(ctxt, "delayed", new HttpServlet() {
             private static final long serialVersionUID = 1L;
 
@@ -351,7 +352,7 @@ public class TestStreamProcessorAsyncStreamError extends Http2TestBase {
             }
         });
         delayed.setAsyncSupported(true);
-        ctxt.addServletMapping("/delayed", "delayed");
+        ctxt.addServletMappingDecoded("/delayed", "delayed");
         Tomcat.addServlet(ctxt, "delayedSync", new HttpServlet() {
             private static final long serialVersionUID = 1L;
 
@@ -367,7 +368,7 @@ public class TestStreamProcessorAsyncStreamError extends Http2TestBase {
                 }
             }
         });
-        ctxt.addServletMapping("/delayed-sync", "delayedSync");
+        ctxt.addServletMappingDecoded("/delayed-sync", "delayedSync");
         tomcat.start();
 
         openClientConnection();
@@ -397,8 +398,11 @@ public class TestStreamProcessorAsyncStreamError extends Http2TestBase {
 
 
     private void sendStreamError() throws Exception {
-        // Stream 3 is half-closed (remote). An empty DATA frame is a stream error.
-        sendData(3, new byte[0]);
+        /*
+         * A WINDOW_UPDATE frame with a zero increment for stream 3 is a stream error. (An empty DATA frame on a
+         * half-closed (remote) stream is treated as a connection error rather than a stream error by this version.)
+         */
+        sendWindowUpdate(3, 0);
 
         // Server should reset the stream
         output.clearTrace();
