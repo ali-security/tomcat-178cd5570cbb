@@ -566,6 +566,64 @@ public class TestAbstractAjpProcessor extends TomcatBaseTest {
         ajpClient.disconnect();
     }
 
+    @Test
+    public void testSecretNearMiss() throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+        Assert.assertTrue(tomcat.getConnector().setProperty("secret", "RIGHTSECRET"));
+        tomcat.start();
+
+        // No file system docBase required
+        Context ctx = getProgrammaticRootContext();
+
+        Tomcat.addServlet(ctx, "helloWorld", new HelloWorldServlet());
+        ctx.addServletMappingDecoded("/", "helloWorld");
+
+        StringManager smClient = StringManager.getManager("org.apache.catalina.valves");
+        String expectedBody = "<p><b>" + smClient.getString("errorReportValve.type") + "</b> " +
+                smClient.getString("errorReportValve.statusReport") + "</p>";
+
+        SimpleAjpClient ajpClient = new SimpleAjpClient();
+
+        ajpClient.setPort(getPort());
+
+        // Secrets that differ from the configured secret only by length, case or a single character
+        String[] wrongSecrets = new String[] { "RIGHTSECRE", "RIGHTSECRETX", "RIGHTSECRES", "rightsecret",
+                "R", "", "RIGHTSECRETRIGHTSECRET" };
+
+        for (String wrongSecret : wrongSecrets) {
+            ajpClient.connect();
+            validateCpong(ajpClient.cping());
+
+            TesterAjpMessage forwardMessage = ajpClient.createForwardMessage();
+            forwardMessage.addAttribute(0x0C, wrongSecret);
+            forwardMessage.end();
+
+            TesterAjpMessage responseHeaders = ajpClient.sendMessage(forwardMessage);
+            // Expect 3 packets: headers, body, end
+            validateResponseHeaders(responseHeaders, 403, "403");
+            TesterAjpMessage responseBody = ajpClient.readMessage();
+            validateResponseBody(responseBody, expectedBody);
+            validateResponseEnd(ajpClient.readMessage(), false);
+        }
+
+        // The correct secret is located part way through the AJP message and must still be accepted
+        ajpClient.connect();
+        validateCpong(ajpClient.cping());
+
+        TesterAjpMessage forwardMessage = ajpClient.createForwardMessage();
+        forwardMessage.addAttribute(0x0C, "RIGHTSECRET");
+        forwardMessage.end();
+
+        TesterAjpMessage responseHeaders = ajpClient.sendMessage(forwardMessage);
+        // Expect 3 packets: headers, body, end
+        validateResponseHeaders(responseHeaders, 200, "200");
+        TesterAjpMessage responseBody = ajpClient.readMessage();
+        validateResponseBody(responseBody, HelloWorldServlet.RESPONSE_TEXT);
+        validateResponseEnd(ajpClient.readMessage(), true);
+
+        ajpClient.disconnect();
+    }
+
     /*
      * A request that fails before the request body has been read must not wait
      * for the request body before the end of the response is sent (the
