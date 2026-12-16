@@ -76,6 +76,7 @@ public class TestOpenSSLEngineOcsp {
     private static final int V_OCSP_CERTSTATUS_REVOKED = 1;
     private static final int V_OCSP_CERTSTATUS_UNKNOWN = 2;
     private static final int OCSP_RESPONSE_STATUS_SUCCESSFUL = 0;
+    private static final int OCSP_RESPONSE_STATUS_TRYLATER = 3;
     private static final int MBSTRING_ASC = 0x1001;
 
     private static final int DEFAULT_OCSP_TIMEOUT = 15000;
@@ -403,6 +404,22 @@ public class TestOpenSSLEngineOcsp {
     }
 
 
+    @Test
+    public void testResponseTryLater() throws Throwable {
+        // The responder is temporarily unable to provide a status. This must be reported in the same way as an
+        // unavailable responder rather than leaving the verification error unset.
+        responseMode = ResponseMode.TRY_LATER;
+
+        createVerificationContext(leafCert, DEFAULT_OCSP_TIMEOUT);
+        Assert.assertEquals(V_OCSP_CERTSTATUS_UNKNOWN, processOCSPRequest(responderUrl(OCSP_PATH)));
+        Assert.assertEquals(X509_V_ERR_UNABLE_TO_GET_CRL, getError());
+        releaseVerificationContext();
+
+        // Soft fail: an unavailable responder does not prevent the client certificate being accepted
+        Assert.assertTrue("Client certificate rejected although OCSP soft fail is used", verifyChain());
+    }
+
+
     private void doTestResponseRejected(ResponseMode mode, int expectedError) throws Throwable {
         responseMode = mode;
 
@@ -503,6 +520,9 @@ public class TestOpenSSLEngineOcsp {
                 }
                 respond(exchange, 500, new byte[0]);
                 break;
+            case TRY_LATER:
+                respondOcspStatus(exchange, OCSP_RESPONSE_STATUS_TRYLATER);
+                break;
             default:
                 respondOcsp(exchange, mode);
         }
@@ -515,6 +535,34 @@ public class TestOpenSSLEngineOcsp {
         byte[] response;
         try {
             response = createOcspResponse(request, mode);
+        } catch (Throwable t) {
+            t.printStackTrace();
+            respond(exchange, 500, new byte[0]);
+            return;
+        }
+        respond(exchange, 200, response);
+    }
+
+
+    /*
+     * Responds with an OCSP response that has the given (unsuccessful) response
+     * status and therefore no response bytes.
+     */
+    private static void respondOcspStatus(HttpExchange exchange, int ocspResponseStatus) throws IOException {
+        byte[] response;
+        try {
+            Object arena = arenaClass.getMethod("ofConfined").invoke(null);
+            Object ocspResponse = nullSegment;
+            try {
+                ocspResponse = ocspResponseCreate.invokeWithArguments(Integer.valueOf(ocspResponseStatus),
+                        nullSegment);
+                response = toDer(arena, ocspResponse);
+            } finally {
+                if (!nullSegment.equals(ocspResponse)) {
+                    call("OCSP_RESPONSE_free", ocspResponse);
+                }
+                ((AutoCloseable) arena).close();
+            }
         } catch (Throwable t) {
             t.printStackTrace();
             respond(exchange, 500, new byte[0]);
@@ -779,6 +827,7 @@ public class TestOpenSSLEngineOcsp {
         EXPIRED,
         NOT_YET_VALID,
         TOO_OLD,
-        SLOW
+        SLOW,
+        TRY_LATER
     }
 }
