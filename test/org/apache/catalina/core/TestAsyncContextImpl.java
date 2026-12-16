@@ -3197,6 +3197,66 @@ public class TestAsyncContextImpl extends TomcatBaseTest {
     }
 
 
+    /*
+     * The encoded solidus are passed through so test%2fx is a single path segment. The dot segments return to the
+     * context path after it. The path used for the dispatch does not contain an encoded solidus so does not depend on
+     * the configuration of the context.
+     */
+    @Test
+    public void testAsyncDispatchEncodedSolidusPassThroughContextReject() throws Exception {
+        doTestAsyncDispatchPaths(new String[][] { { "/test/../test%2fx/../test/semicolon/foo", "/foo|/foo" } },
+                "passthrough", "passthrough", "reject", "reject", false, 200);
+    }
+
+
+    @Test
+    public void testAsyncDispatchEncodedSolidusPassThroughContextPassThrough() throws Exception {
+        doTestAsyncDispatchPaths(new String[][] { { "/test/../test%2fx/../test/semicolon/foo", "/foo|/foo" } },
+                "passthrough", "passthrough", "passthrough", "passthrough", false, 200);
+    }
+
+
+    /*
+     * Path parameters are removed before the request URI is decoded so an encoded solidus or reverse solidus within one
+     * is not a separator. The path used for the dispatch is the path that follows the path parameters.
+     */
+    @Test
+    public void testAsyncDispatchEncodedSeparatorInPathParameter() throws Exception {
+        doTestAsyncDispatchPaths(new String[][] { { "/test;v=%2fignored/semicolon/foo", "/foo|/foo" },
+                { "/test;v=%5cignored/semicolon/foo", "/foo|/foo" } }, "decode", "decode", "decode", "decode", true,
+                200);
+    }
+
+
+    private void doTestAsyncDispatchPaths(String[][] cases, String encodedSolidusHandling,
+            String encodedReverseSolidusHandling, String contextEncodedSolidusHandling,
+            String contextEncodedReverseSolidusHandling, boolean allowBackslash, int expectedStatus)
+            throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+        tomcat.getConnector().setEncodedSolidusHandling(encodedSolidusHandling);
+        tomcat.getConnector().setEncodedReverseSolidusHandling(encodedReverseSolidusHandling);
+        tomcat.getConnector().setAllowBackslash(allowBackslash);
+        Context context = tomcat.addContext("/test", null);
+        context.setEncodedSolidusHandling(contextEncodedSolidusHandling);
+        context.setEncodedReverseSolidusHandling(contextEncodedReverseSolidusHandling);
+
+        Wrapper w = Tomcat.addServlet(context, "semicolon", new AsyncDispatchPathInfoServlet());
+        w.setAsyncSupported(true);
+        context.addServletMappingDecoded("/semicolon/*", "semicolon");
+        tomcat.start();
+
+        for (String[] testCase : cases) {
+            ByteChunk responseBody = new ByteChunk();
+            int rc = getUrl("http://localhost:" + getPort() + testCase[0], responseBody, null);
+
+            Assert.assertEquals(testCase[0], expectedStatus, rc);
+            if (expectedStatus == 200) {
+                Assert.assertEquals(testCase[0], testCase[1], responseBody.toString());
+            }
+        }
+    }
+
+
     private void doTestAsyncDispatchPath(String path, String expected) throws Exception {
         Tomcat tomcat = getTomcatInstance();
         Context context = tomcat.addContext("/test", null);
@@ -3227,6 +3287,7 @@ public class TestAsyncContextImpl extends TomcatBaseTest {
 
         // The async timeout is 10s
         Assert.assertTrue("Request waited for the async timeout: " + elapsed + "ms", elapsed < 5000);
+        Assert.assertTrue("The caller thread must return", servlet.callerDone.await(5, TimeUnit.SECONDS));
         Assert.assertTrue("The caller must be told about the failure", servlet.callerException.get() instanceof
                 UnsupportedOperationException);
         /*
@@ -3289,6 +3350,8 @@ public class TestAsyncContextImpl extends TomcatBaseTest {
         private final transient AtomicReference<Throwable> callerException = new AtomicReference<>();
         private final transient AtomicReference<Throwable> listenerThrowable = new AtomicReference<>();
         private final transient CountDownLatch completed = new CountDownLatch(1);
+        // The caller thread records its exception after dispatch() returns, which may be after the response completes
+        private final transient CountDownLatch callerDone = new CountDownLatch(1);
 
         AsyncDispatchNoArgFailureServlet(boolean containerThread) {
             this.containerThread = containerThread;
@@ -3358,6 +3421,8 @@ public class TestAsyncContextImpl extends TomcatBaseTest {
                         ac.dispatch();
                     } catch (RuntimeException e) {
                         callerException.set(e);
+                    } finally {
+                        callerDone.countDown();
                     }
                 }).start();
             }
