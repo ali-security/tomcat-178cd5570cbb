@@ -21,7 +21,9 @@ import java.io.FileOutputStream;
 import java.io.FileWriter;
 import java.io.IOException;
 import java.io.StringReader;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -1014,6 +1016,46 @@ public class TestWebdavServlet extends TomcatBaseTest {
         client.processRequest(true);
         Assert.assertEquals(HttpServletResponse.SC_FORBIDDEN, client.getStatusCode());
 }
+
+
+    /*
+     * A recursive COPY (or MOVE) must not copy the special directories (WEB-INF / META-INF) to a location where they
+     * are accessible when access to special paths has been disabled.
+     */
+    @Test
+    public void testCopySkipsSpecialPaths() throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+
+        // Create a temp webapp that can be safely written to
+        File tempWebapp = new File(getTemporaryDirectory(), "webdav-copyspecial" + UUID.randomUUID());
+        File webInf = new File(tempWebapp, "WEB-INF");
+        Assert.assertTrue(webInf.mkdirs());
+        try (FileWriter fw = new FileWriter(new File(webInf, "secret.txt"))) {
+            fw.write("secret");
+        }
+        Assert.assertTrue(new File(tempWebapp, "dir").mkdirs());
+
+        Context ctxt = tomcat.addContext("", tempWebapp.getAbsolutePath());
+        WebdavServlet servlet = new WebdavServlet();
+        Wrapper webdavServlet = Tomcat.addServlet(ctxt, "webdav", servlet);
+        webdavServlet.addInitParameter("readonly", "false");
+        webdavServlet.setLoadOnStartup(1);
+        ctxt.addServletMappingDecoded("/*", "webdav");
+        tomcat.start();
+
+        // The recursive copy step for each child of a collection being copied with Depth: infinity
+        Method copyResource = WebdavServlet.class.getDeclaredMethod("copyResource", Map.class, String.class,
+                String.class, boolean.class);
+        copyResource.setAccessible(true);
+        Map<String,Integer> errorList = new HashMap<>();
+        copyResource.invoke(servlet, errorList, "/WEB-INF", "/dir/WEB-INF", Boolean.TRUE);
+
+        Assert.assertFalse("WEB-INF must not have been copied", new File(tempWebapp, "dir/WEB-INF").exists());
+
+        ByteChunk res = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + "/dir/WEB-INF/secret.txt", res, null);
+        Assert.assertEquals(HttpServletResponse.SC_NOT_FOUND, rc);
+    }
 
 
     @Test
